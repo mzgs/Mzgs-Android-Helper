@@ -50,17 +50,17 @@ dependencies {
     implementation("androidx.core:core-ktx:1.19.1")
     
     // Compose
-    implementation(platform("androidx.compose:compose-bom:2026.09.00"))
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.runtime:runtime")
     implementation("com.google.android.ump:user-messaging-platform:4.0.0")
 
     // Firebase
-    implementation(platform("com.google.firebase:firebase-bom:34.19.0"))
+    implementation(platform("com.google.firebase:firebase-bom:35.3.0"))
     implementation("com.google.firebase:firebase-analytics")
 
     // AdMob (exposed to consuming modules)
-    api("com.google.android.gms:play-services-ads:25.5.0")
+    api("com.google.android.gms:play-services-ads:25.6.0")
 
     // AppLovin MAX Mediation Adapters
     
@@ -71,7 +71,7 @@ dependencies {
     
     // Google Play Services
     implementation("com.google.android.play:review:2.0.2")
-    implementation("com.applovin:applovin-sdk:13.6.4")
+    implementation("com.applovin:applovin-sdk:13.7.1")
 
 
     // Testing
