@@ -27,7 +27,7 @@ Building this repository requires Gradle 9.3.1 (provided by `./gradlew`), Androi
 Gradle Plugin 9.1.1, JDK 17 or 21, and Android SDK 37. Set Android Studio's Gradle
 JDK or `JAVA_HOME` to that JDK; the bundled Javadoc generator fails on JDK 25.
 AGP supplies built-in Kotlin; the Kotlin compiler and Compose compiler plugin
-remain at 2.2.21.
+use 2.4.21.
 
 ```sh
 ./gradlew :mzgshelper:build :mzgshelper:publishToMavenLocal :app:assembleDebug
