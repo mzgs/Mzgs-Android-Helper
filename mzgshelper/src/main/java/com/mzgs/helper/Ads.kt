@@ -18,15 +18,15 @@ object Ads {
     @Volatile private var adRevenueListener: ((AdRevenue) -> Unit)? = null
 
     /**
-     * Registers a listener called when an AdMob or AppLovin MAX ad reports impression-level revenue.
-     * Pass null to clear the listener.
+     * Registers a listener called when an AdMob or AppLovin MAX ad reports positive
+     * impression-level revenue (`revenue > 0.0`). Pass null to clear the listener.
      */
     fun setAdRevenueListener(onAdRevenue: ((AdRevenue) -> Unit)?) {
         adRevenueListener = onAdRevenue
     }
 
     internal fun notifyAdRevenue(revenue: AdRevenue) {
-        if (!revenue.revenue.isFinite() || revenue.revenue < 0.0) {
+        if (!revenue.revenue.isFinite() || revenue.revenue <= 0.0) {
             return
         }
         val listener = adRevenueListener ?: return

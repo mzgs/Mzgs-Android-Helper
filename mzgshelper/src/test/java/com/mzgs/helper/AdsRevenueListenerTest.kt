@@ -13,7 +13,7 @@ class AdsRevenueListenerTest {
     }
 
     @Test
-    fun listenerReceivesValidRevenueAndIgnoresInvalidSentinels() {
+    fun listenerReceivesPositiveRevenueAndIgnoresZeroOrInvalidValues() {
         val received = mutableListOf<AdRevenue>()
         Ads.setAdRevenueListener { received += it }
 
@@ -26,16 +26,16 @@ class AdsRevenueListenerTest {
             adUnitId = "unit-1",
             precision = "exact",
         )
-        val zero = paid.copy(revenue = 0.0, network = "admob", precision = "unknown")
 
         Ads.notifyAdRevenue(paid)
-        Ads.notifyAdRevenue(zero)
+        Ads.notifyAdRevenue(paid.copy(revenue = 0.0))
+        Ads.notifyAdRevenue(paid.copy(revenue = -0.0))
         Ads.notifyAdRevenue(paid.copy(revenue = -1.0))
         Ads.notifyAdRevenue(paid.copy(revenue = Double.NaN))
         Ads.notifyAdRevenue(paid.copy(revenue = Double.POSITIVE_INFINITY))
         Ads.notifyAdRevenue(paid.copy(revenue = Double.NEGATIVE_INFINITY))
 
-        assertEquals(listOf(paid, zero), received)
+        assertEquals(listOf(paid), received)
     }
 
     @Test

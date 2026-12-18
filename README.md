@@ -264,8 +264,9 @@ ApplovinMaxMediation.setInitListener {
 
 ### Ad revenue listener
 
-Register a single listener to receive impression-level earnings from both AdMob and AppLovin MAX
-across all ad formats (interstitial, rewarded, app open, banner, MREC, native):
+Register a single listener to receive positive impression-level earnings (`revenue > 0.0`) from
+both AdMob and AppLovin MAX across all ad formats (interstitial, rewarded, app open, banner, MREC,
+native):
 
 ```kotlin
 Ads.setAdRevenueListener { earning ->
@@ -277,7 +278,7 @@ Ads.setAdRevenueListener { earning ->
 Ads.setAdRevenueListener(null)
 ```
 
-For AdMob, enable **Impression-level ad revenue** in the AdMob console (**Settings -> Account -> Account controls**); otherwise AdMob reports `0.0` with `precision = "unknown"`.
+For AdMob, enable **Impression-level ad revenue** in the AdMob console (**Settings -> Account -> Account controls**); otherwise AdMob reports `0.0` and the listener will not be invoked.
 
 ### MainActivity splash completion
 
