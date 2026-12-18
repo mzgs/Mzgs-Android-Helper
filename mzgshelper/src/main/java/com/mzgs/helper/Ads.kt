@@ -2,6 +2,7 @@ package com.mzgs.helper
 
 import android.app.Activity
 import android.os.Bundle
+import android.util.Log
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -14,6 +15,31 @@ import com.google.android.gms.ads.AdSize
 object Ads {
 
     private val validNetworks = setOf("applovin", "admob")
+    @Volatile private var adRevenueListener: ((AdRevenue) -> Unit)? = null
+
+    /**
+     * Registers a listener called when an AdMob or AppLovin MAX ad reports impression-level revenue.
+     * Pass null to clear the listener.
+     */
+    fun setAdRevenueListener(onAdRevenue: ((AdRevenue) -> Unit)?) {
+        adRevenueListener = onAdRevenue
+    }
+
+    internal fun notifyAdRevenue(revenue: AdRevenue) {
+        if (!revenue.revenue.isFinite() || revenue.revenue < 0.0) {
+            return
+        }
+        val listener = adRevenueListener ?: return
+        try {
+            listener(revenue)
+        } catch (e: Exception) {
+            try {
+                Log.e("Ads", "Ad revenue listener failed", e)
+            } catch (_: RuntimeException) {
+                // android.util.Log is unmocked in local JVM unit tests.
+            }
+        }
+    }
 
     /**
      * Overrides the default value used by interstitial APIs for app open fallback.
@@ -633,3 +659,13 @@ object Ads {
             .ifEmpty { validNetworks.toList() }
     }
 }
+
+data class AdRevenue(
+    val revenue: Double,
+    val currency: String,
+    val network: String,
+    val adSource: String,
+    val adType: String,
+    val adUnitId: String,
+    val precision: String,
+)

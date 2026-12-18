@@ -35,10 +35,12 @@ import com.google.android.gms.ads.AdListener
 import com.google.android.gms.ads.AdLoader
 import com.google.android.gms.ads.AdRequest
 import com.google.android.gms.ads.AdSize
+import com.google.android.gms.ads.AdValue
 import com.google.android.gms.ads.AdView
 import com.google.android.gms.ads.FullScreenContentCallback
 import com.google.android.gms.ads.LoadAdError
 import com.google.android.gms.ads.MobileAds
+import com.google.android.gms.ads.ResponseInfo
 import com.google.android.gms.ads.appopen.AppOpenAd
 import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
@@ -219,6 +221,14 @@ object AdmobMediation {
             request,
             object : InterstitialAdLoadCallback() {
                 override fun onAdLoaded(ad: InterstitialAd) {
+                    ad.setOnPaidEventListener { adValue ->
+                        reportAdRevenue(
+                            adType = "interstitial",
+                            adUnitId = ad.adUnitId,
+                            adValue = adValue,
+                            responseInfo = ad.responseInfo,
+                        )
+                    }
                     interstitialAd = ad
                     interstitialLoadedAtMs = SystemClock.elapsedRealtime()
                     isInterstitialLoading = false
@@ -276,6 +286,14 @@ object AdmobMediation {
             request,
             object : RewardedAdLoadCallback() {
                 override fun onAdLoaded(ad: RewardedAd) {
+                    ad.setOnPaidEventListener { adValue ->
+                        reportAdRevenue(
+                            adType = "rewarded",
+                            adUnitId = ad.adUnitId,
+                            adValue = adValue,
+                            responseInfo = ad.responseInfo,
+                        )
+                    }
                     rewardedAd = ad
                     rewardedLoadedAtMs = SystemClock.elapsedRealtime()
                     isRewardedLoading = false
@@ -333,6 +351,14 @@ object AdmobMediation {
             request,
             object : AppOpenAd.AppOpenAdLoadCallback() {
                 override fun onAdLoaded(ad: AppOpenAd) {
+                    ad.setOnPaidEventListener { adValue ->
+                        reportAdRevenue(
+                            adType = "app_open",
+                            adUnitId = ad.adUnitId,
+                            adValue = adValue,
+                            responseInfo = ad.responseInfo,
+                        )
+                    }
                     appOpenAd = ad
                     appOpenLoadedAtMs = SystemClock.elapsedRealtime()
                     isAppOpenLoading = false
@@ -553,9 +579,18 @@ object AdmobMediation {
                         modifier = modifier,
                         factory = { viewContext ->
                             AdView(viewContext).also { adView ->
+                                val adType = if (resolvedAdSize == AdSize.MEDIUM_RECTANGLE) "mrec" else "banner"
                                 adViewState.value = adView
                                 adView.adUnitId = resolvedAdUnitId
                                 adView.setAdSize(resolvedAdSize)
+                                adView.setOnPaidEventListener { adValue ->
+                                    reportAdRevenue(
+                                        adType = adType,
+                                        adUnitId = resolvedAdUnitId,
+                                        adValue = adValue,
+                                        responseInfo = adView.responseInfo,
+                                    )
+                                }
                                 adView.adListener = object : AdListener() {
                                     override fun onAdLoaded() {
                                         hasLoadedSuccessfully.value = true
@@ -668,6 +703,14 @@ object AdmobMediation {
                     isLoading.value = true
                     val adLoader = AdLoader.Builder(context, resolvedAdUnitId)
                         .forNativeAd { nativeAd ->
+                            nativeAd.setOnPaidEventListener { adValue ->
+                                reportAdRevenue(
+                                    adType = "native",
+                                    adUnitId = resolvedAdUnitId,
+                                    adValue = adValue,
+                                    responseInfo = nativeAd.responseInfo,
+                                )
+                            }
                             nativeAdState.value?.destroy()
                             nativeAdState.value = nativeAd
                             isLoading.value = false
@@ -1178,6 +1221,25 @@ object AdmobMediation {
         return true
     }
 
+    private fun reportAdRevenue(
+        adType: String,
+        adUnitId: String,
+        adValue: AdValue,
+        responseInfo: ResponseInfo?,
+    ) {
+        Ads.notifyAdRevenue(
+            AdRevenue(
+                revenue = adValue.valueMicros / 1_000_000.0,
+                currency = adValue.currencyCode,
+                network = "admob",
+                adSource = responseInfo?.loadedAdapterResponseInfo?.adSourceName.orEmpty(),
+                adType = adType,
+                adUnitId = adUnitId,
+                precision = admobPrecisionName(adValue.precisionType),
+            ),
+        )
+    }
+
     private fun getAdMobAppId(context: Context): String? {
         return try {
             val appInfo = context.packageManager.getApplicationInfo(
@@ -1207,3 +1269,10 @@ data class AdmobDebug(
     var useTestAds: Boolean = true,
     var useEmptyIds: Boolean = false,
 )
+
+internal fun admobPrecisionName(precisionType: Int): String = when (precisionType) {
+    AdValue.PrecisionType.ESTIMATED -> "estimated"
+    AdValue.PrecisionType.PUBLISHER_PROVIDED -> "publisher_provided"
+    AdValue.PrecisionType.PRECISE -> "precise"
+    else -> "unknown"
+}

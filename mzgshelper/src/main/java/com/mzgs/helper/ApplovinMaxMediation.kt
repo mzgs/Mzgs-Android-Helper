@@ -255,9 +255,13 @@ object ApplovinMaxMediation {
                             existing?.destroy()
                             val adFormat = if (isMrec) MaxAdFormat.MREC else MaxAdFormat.BANNER
                             val newAdView = MaxAdView(resolvedAdUnitId, adFormat).also { adView ->
+                                val adType = if (isMrec) "mrec" else "banner"
                                 adView.tag = requestKey
                                 adView.layoutParams = FrameLayout.LayoutParams(widthPx, heightPx)
                                 adView.setBackgroundColor(Color.TRANSPARENT)
+                                adView.setRevenueListener { ad ->
+                                    reportAdRevenue(adType, resolvedAdUnitId, ad)
+                                }
                                 adView.setListener(object : MaxAdViewAdListener {
                                     override fun onAdLoaded(ad: MaxAd) {
                                         hasLoadedSuccessfully.value = true
@@ -388,6 +392,9 @@ object ApplovinMaxMediation {
                 val retrySignal = remember(resolvedAdUnitId) { mutableStateOf(0) }
 
                 DisposableEffect(resolvedAdUnitId) {
+                    nativeAdLoader.setRevenueListener { ad ->
+                        reportAdRevenue("native", resolvedAdUnitId, ad)
+                    }
                     nativeAdLoader.setNativeAdListener(object : MaxNativeAdListener() {
                         override fun onNativeAdLoaded(nativeAdView: MaxNativeAdView?, nativeAd: MaxAd) {
                             val container = nativeAdContainerState.value
@@ -750,6 +757,9 @@ object ApplovinMaxMediation {
             return
         }
         interstitialAd = MaxInterstitialAd(config.INTERSTITIAL_AD_UNIT_ID).also { interstitial ->
+            interstitial.setRevenueListener { ad ->
+                reportAdRevenue("interstitial", config.INTERSTITIAL_AD_UNIT_ID, ad)
+            }
             interstitial.setListener(object : MaxAdListener {
                 override fun onAdLoaded(ad: MaxAd) {
                     isInterstitialLoading = false
@@ -834,6 +844,9 @@ object ApplovinMaxMediation {
             return
         }
         rewardedAd = MaxRewardedAd.getInstance(config.REWARDED_AD_UNIT_ID).also { rewarded ->
+            rewarded.setRevenueListener { ad ->
+                reportAdRevenue("rewarded", config.REWARDED_AD_UNIT_ID, ad)
+            }
             rewarded.setListener(object : MaxRewardedAdListener {
                 override fun onAdLoaded(ad: MaxAd) {
                     isRewardedLoading = false
@@ -922,6 +935,9 @@ object ApplovinMaxMediation {
             return
         }
         appOpenAd = MaxAppOpenAd(config.APP_OPEN_AD_UNIT_ID).also { appOpen ->
+            appOpen.setRevenueListener { ad ->
+                reportAdRevenue("app_open", config.APP_OPEN_AD_UNIT_ID, ad)
+            }
             appOpen.setListener(object : MaxAdListener {
                 override fun onAdLoaded(ad: MaxAd) {
                     isAppOpenLoading = false
@@ -1011,6 +1027,20 @@ object ApplovinMaxMediation {
             .setStarRatingContentViewGroupId(R.id.applovin_native_star_rating)
             .build()
         return MaxNativeAdView(binder, context)
+    }
+
+    private fun reportAdRevenue(adType: String, fallbackAdUnitId: String, ad: MaxAd) {
+        Ads.notifyAdRevenue(
+            AdRevenue(
+                revenue = ad.revenue,
+                currency = "USD",
+                network = "applovin",
+                adSource = ad.networkName.orEmpty(),
+                adType = adType,
+                adUnitId = ad.adUnitId.orEmpty().ifBlank { fallbackAdUnitId },
+                precision = ad.revenuePrecision.orEmpty(),
+            ),
+        )
     }
 
     private fun getAppLovinSdkKey(context: Context): String? {
