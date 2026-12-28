@@ -71,6 +71,7 @@ dependencies {
     
     // Google Play Services
     implementation("com.google.android.play:review:2.0.2")
+    implementation("com.android.installreferrer:installreferrer:2.2")
     implementation("com.applovin:applovin-sdk:13.7.1")
 
 

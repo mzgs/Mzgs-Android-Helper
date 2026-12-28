@@ -56,6 +56,7 @@ fun printLine(message: Any? = null) {
 object MzgsHelper {
     
     private const val TAG = "MzgsHelper"
+    private const val UTM_REFERRER_PREF_KEY = "mzgs_install_referrer"
     private val firstActivityCreatedHandled = AtomicBoolean(false)
     private val firstActivityResumedHandled = AtomicBoolean(false)
     private var activityDetectRegistered = false
@@ -72,6 +73,14 @@ object MzgsHelper {
     private var lastResumedActivityRef: WeakReference<Activity>? = null
     private var pendingForegroundActivityRef: WeakReference<Activity>? = null
     private val appOpenSuppression = AppOpenAdSuppression()
+    private val utmFetcher = UtmReferrerFetcher(
+        readCachedRaw = {
+            if (Pref.exists(UTM_REFERRER_PREF_KEY)) Pref.getString(UTM_REFERRER_PREF_KEY, "") else null
+        },
+        writeCachedRaw = { raw ->
+            Pref.set(UTM_REFERRER_PREF_KEY, raw)
+        },
+    )
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     var onFirstActivityCreatedListener: ((Activity) -> Unit)? = null
@@ -80,12 +89,17 @@ object MzgsHelper {
         "PK", "TR", "VN", "RU", "SG", "MO", "TW", "PY"
     )
     private val allowedCountryRemoteListenerRegistered = AtomicBoolean(false)
+    private val ipCountryFetchStarted = AtomicBoolean(false)
+    @Volatile
     private var restrictedCountries: List<String> = defaultRestrictedCountries
+    @Volatile
     private var fallbackRestrictedCountries: List<String> = defaultRestrictedCountries
     @Volatile
     private var allowedCountryContext: Context? = null
 
+    @Volatile
     var isAllowedCountry = true
+    @Volatile
     var IPCountry: String? = null
 
     private val activityDetectCallbacks = object : Application.ActivityLifecycleCallbacks {
@@ -376,41 +390,27 @@ object MzgsHelper {
 
 
     fun getPhoneCountries(context: Context): List<String> {
-
-        val countries = mutableListOf<String>()
         val appContext = context.applicationContext
+        var simCountry: String? = null
+        var networkCountry: String? = null
+        var localeCountry: String? = null
         try {
             val telephonyManager = appContext.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
             telephonyManager?.let {
-                // Add SIM country code if available
-                val simCountry = it.simCountryIso?.uppercase(Locale.ROOT)
-                if (!simCountry.isNullOrEmpty()) {
-                    countries.add(simCountry)
-                    Log.d("LibHelper", "SIM country: $simCountry")
-                }
-
-                // Add network country code if available
-                val networkCountry = it.networkCountryIso?.uppercase(Locale.ROOT)
-                if (!networkCountry.isNullOrEmpty() && !countries.contains(networkCountry)) {
-                    countries.add(networkCountry)
-                    Log.d("LibHelper", "Network country: $networkCountry")
-                }
+                simCountry = it.simCountryIso
+                networkCountry = it.networkCountryIso
             }
 
-            // Add system locale country (from phone settings)
-            val localeCountry =
-                appContext.resources.configuration.locales[0].country
-            if (!localeCountry.isNullOrEmpty()) {
-                val upperLocale = localeCountry.uppercase(Locale.ROOT)
-                if (!countries.contains(upperLocale)) {
-                    countries.add(upperLocale)
-                    Log.d("LibHelper", "Locale country from settings: $upperLocale")
-                }
+            // Locale country reflects UI language region (e.g. en_US/en_GB), so only read it as a fallback.
+            val locales = appContext.resources.configuration.locales
+            if (!locales.isEmpty) {
+                localeCountry = locales[0].country
             }
         } catch (e: Exception) {
             Log.e("LibHelper", "Error getting phone countries", e)
         }
 
+        val countries = resolvePhoneCountries(simCountry, networkCountry, localeCountry)
         Log.d("LibHelper", "All detected countries: ${countries.joinToString(", ")}")
         return countries
     }
@@ -418,8 +418,16 @@ object MzgsHelper {
     /**
      * Set country using IP geolocation (async, non-blocking)
      */
-   private fun setIPCountry(context: Context ) {
+    private fun maybeFetchIPCountry(context: Context) {
+        val onlyFreeMusic = Remote.getBool("only_free_music", false)
+        if (!shouldFetchIpCountry(onlyFreeMusic, isAllowedCountry, IPCountry)) {
+            return
+        }
+        if (!ipCountryFetchStarted.compareAndSet(false, true)) {
+            return
+        }
 
+        val appContext = context.applicationContext
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val url = URL("https://ipinfo.io/json")
@@ -429,11 +437,12 @@ object MzgsHelper {
 
                 val response = connection.getInputStream().bufferedReader().use { it.readText() }
                 val json = JSONObject(response)
-                IPCountry = json.optString("country")?.uppercase(Locale.ROOT) ?: "US"
+                val parsedCountry = json.optString("country").trim().uppercase(Locale.ROOT)
+                IPCountry = parsedCountry.ifEmpty { "US" }
                 Log.d("LibHelper", "IP country set to: $IPCountry")
-                setIsAllowedCountry(context)
+                setIsAllowedCountry(appContext)
             } catch (e: Exception) {
-                Log.e("LibHelper", "Error getting country from IP, defaulting to US", e)
+                Log.e("LibHelper", "Error getting country from IP", e)
                 IPCountry = "X"
             }
         }
@@ -459,28 +468,21 @@ object MzgsHelper {
                 allowedCountryContext?.let { countryContext ->
                     setRestrictedCountriesFromRemoteConfig()
                     setIsAllowedCountry(countryContext)
+                    maybeFetchIPCountry(countryContext)
                 }
             }
         }
         setRestrictedCountriesFromRemoteConfig()
-
         setIsAllowedCountry(appContext)
-
-        if (!isAllowedCountry){
-            return
-        }
-
-        setIPCountry(appContext)
-
+        maybeFetchIPCountry(appContext)
     }
 
 
-   private fun setIsAllowedCountry(context: Context ) {
-
-
+    private fun setIsAllowedCountry(context: Context) {
         // Check if only free music mode is enabled
         if (Remote.getBool("only_free_music", false)) {
             val allowedCountries = Remote.getStringArray("allowed_countries", emptyList())
+                .map { it.trim().uppercase(Locale.ROOT) }
             
             // Get all phone countries
             val phoneCountries = getPhoneCountries(context)
@@ -606,6 +608,30 @@ object MzgsHelper {
         }
     }
     
+    /**
+     * Returns the cached Play Store install referrer UTM data if previously fetched, or null.
+     */
+    fun getCachedUtm(context: Context): UtmInfo? {
+        Pref.init(context.applicationContext)
+        return utmFetcher.getCached()
+    }
+
+    /**
+     * Reads Play Store install referrer UTM parameters once, caches them in [Pref], and passes
+     * the parsed [UtmInfo] to [onResult] (or null if the Play Install Referrer request fails).
+     * Subsequent calls return the cached value immediately without reconnecting to Play Store.
+     */
+    fun fetchUtm(
+        context: Context,
+        onResult: (UtmInfo?) -> Unit = {},
+    ) {
+        val appContext = context.applicationContext
+        Pref.init(appContext)
+        utmFetcher.fetch(onResult) { onComplete ->
+            requestPlayInstallReferrer(appContext, onComplete)
+        }
+    }
+
     /**
      * Shows the native in-app rating dialog using Google Play In-App Review API
      * 
@@ -1083,3 +1109,30 @@ object ActionCounter {
         return Pref.getInt(key, 0)
     }
 }
+
+internal fun resolvePhoneCountries(
+    simCountry: String?,
+    networkCountry: String?,
+    localeCountry: String?,
+): List<String> {
+    val countries = mutableListOf<String>()
+    fun addNormalized(code: String?) {
+        val normalized = code?.trim()?.uppercase(Locale.ROOT).orEmpty()
+        if (normalized.isNotEmpty() && normalized !in countries) {
+            countries.add(normalized)
+        }
+    }
+
+    addNormalized(simCountry)
+    addNormalized(networkCountry)
+    if (countries.isEmpty()) {
+        addNormalized(localeCountry)
+    }
+    return countries
+}
+
+internal fun shouldFetchIpCountry(
+    onlyFreeMusic: Boolean,
+    isAllowedCountry: Boolean,
+    ipCountry: String?,
+): Boolean = ipCountry == null && (onlyFreeMusic || isAllowedCountry)

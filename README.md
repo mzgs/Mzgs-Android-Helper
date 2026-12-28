@@ -9,7 +9,7 @@ Android helper library with utility tools and dual ad mediation (AdMob + AppLovi
 - Compose ad views for banner, MREC, and native ads (AdMob + AppLovin).
 - UMP consent flow helper with optional debug EEA forcing.
 - Simple splash screen with progress + auto-dismiss.
-- Remote config (JSON), country allow/deny gating, and in-app review helper.
+- Remote config (JSON), country allow/deny gating, Play Install Referrer UTM helper, and in-app review helper.
 - Firebase Analytics helper for ad events plus simple prefs/counters.
 
 ## ✅ Requirements
@@ -522,6 +522,27 @@ Remote.initSync(
     url = "https://example.com/android.json",
 )
 ```
+
+### Install UTM attribution
+
+Read Play Store install referrer UTM parameters (`utm_source`, `utm_medium`, `utm_campaign`,
+`utm_term`, `utm_content`, plus `rawReferrer`) once and cache them in `Pref`:
+
+```kotlin
+// Call on startup (e.g. in App.onCreate or MainActivity.onCreate).
+// Subsequent calls return the cached value immediately without reconnecting to Play Store.
+MzgsHelper.fetchUtm(this) { utm ->
+    if (utm != null) {
+        // Use utm.source, utm.medium, utm.campaign, utm.term, utm.content, utm.rawReferrer.
+    }
+}
+
+// Synchronous read of the cached UTM data (returns null until fetchUtm succeeds).
+val cachedUtm = MzgsHelper.getCachedUtm(this)
+```
+
+Failed Play Install Referrer lookups (for example, when Play Store is unavailable) return `null`
+and are not cached, so a later launch can retry.
 
 ### Other helpers
 

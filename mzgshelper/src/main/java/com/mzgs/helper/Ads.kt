@@ -11,6 +11,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.google.android.gms.ads.AdSize
+import kotlinx.coroutines.delay
+
+private const val BANNER_RETRY_INITIAL_DELAY_MS = 30_000L
+private const val BANNER_MAX_RETRY_ROUNDS = 3
+
+internal fun bannerRetryDelayMs(retryRound: Int): Long? {
+    if (retryRound < 0 || retryRound >= BANNER_MAX_RETRY_ROUNDS) return null
+    return BANNER_RETRY_INITIAL_DELAY_MS shl retryRound
+}
 
 object Ads {
 
@@ -492,14 +501,27 @@ object Ads {
         val orderedNetworks = normalizedNetworks(networks)
         val isMrec = adSize == AdSize.MEDIUM_RECTANGLE
 
-        var activeIndex by remember(networks, adUnitId, adSize?.toString()) { mutableStateOf(0) }
-        var failedNetworks by remember(networks, adUnitId, adSize?.toString()) { mutableStateOf(setOf<String>()) }
-        var pendingIndex by remember(networks, adUnitId, adSize?.toString()) { mutableStateOf<Int?>(null) }
+        val stateKey = Triple(networks, adUnitId, adSize?.toString())
+        var activeIndex by remember(stateKey) { mutableStateOf(0) }
+        var failedNetworks by remember(stateKey) { mutableStateOf(setOf<String>()) }
+        var pendingIndex by remember(stateKey) { mutableStateOf<Int?>(null) }
+        var retryRound by remember(stateKey) { mutableStateOf(0) }
+        var retryTrigger by remember(stateKey) { mutableStateOf(0) }
 
         LaunchedEffect(pendingIndex) {
             val nextIndex = pendingIndex ?: return@LaunchedEffect
             activeIndex = nextIndex
             pendingIndex = null
+        }
+
+        LaunchedEffect(stateKey, retryTrigger) {
+            if (retryTrigger == 0) return@LaunchedEffect
+            val delayMs = bannerRetryDelayMs(retryRound) ?: return@LaunchedEffect
+            delay(delayMs)
+            retryRound += 1
+            failedNetworks = emptySet()
+            pendingIndex = null
+            activeIndex = 0
         }
 
         fun handleFailure(network: String, message: String) {
@@ -513,6 +535,9 @@ object Ads {
                 activeIndex = -1
                 pendingIndex = null
                 onAdFailedToLoad?.invoke(message)
+                if (bannerRetryDelayMs(retryRound) != null) {
+                    retryTrigger += 1
+                }
             } else {
                 activeIndex = -1
                 pendingIndex = nextIndex

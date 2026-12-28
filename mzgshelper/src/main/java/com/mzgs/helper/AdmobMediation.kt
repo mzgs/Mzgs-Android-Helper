@@ -490,6 +490,9 @@ object AdmobMediation {
             return false
         }
         if (ad == null) {
+            if (interstitialRetryRunnable == null) {
+                requestInterstitialLoad(activity.applicationContext)
+            }
             onAdClosed()
             return false
         }
@@ -1080,6 +1083,9 @@ object AdmobMediation {
             return false
         }
         if (ad == null) {
+            if (rewardedRetryRunnable == null) {
+                requestRewardedLoad(activity.applicationContext)
+            }
             onAdClosed()
             return false
         }
@@ -1178,6 +1184,9 @@ object AdmobMediation {
             return false
         }
         if (ad == null) {
+            if (appOpenRetryRunnable == null) {
+                requestAppOpenAdLoad(activity.applicationContext)
+            }
             FirebaseAnalyticsManager.logAdNotReady(
                 adType = "app_open",
                 adUnitId = config.APP_OPEN_AD_UNIT_ID,

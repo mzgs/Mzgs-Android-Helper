@@ -195,6 +195,9 @@ object ApplovinMaxMediation {
             return false
         }
         if (ad == null || !ad.isReady) {
+            if (interstitialRetryRunnable == null) {
+                loadInterstitial(activity.applicationContext)
+            }
             onAdClosed()
             return false
         }
@@ -506,6 +509,9 @@ object ApplovinMaxMediation {
             return false
         }
         if (ad == null || !ad.isReady) {
+            if (rewardedRetryRunnable == null) {
+                loadRewarded(activity.applicationContext)
+            }
             onAdClosed()
             return false
         }
@@ -637,6 +643,9 @@ object ApplovinMaxMediation {
             return false
         }
         if (ad == null || !ad.isReady) {
+            if (appOpenRetryRunnable == null) {
+                loadAppOpenAd(activity.applicationContext)
+            }
             FirebaseAnalyticsManager.logAdNotReady(
                 adType = "app_open",
                 adUnitId = config.APP_OPEN_AD_UNIT_ID,
