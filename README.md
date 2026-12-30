@@ -110,7 +110,14 @@ Add to your `AndroidManifest.xml`:
 ### Application class (App.kt)
 
 ```kotlin
+import android.app.Activity
+import android.app.ActivityManager
 import android.app.Application
+import android.content.Context
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import androidx.compose.runtime.mutableIntStateOf
 import com.mzgs.helper.AdmobConfig
 import com.mzgs.helper.AdmobDebug
 import com.mzgs.helper.AdmobMediation
@@ -123,14 +130,59 @@ import com.mzgs.helper.MzgsHelper
 import com.mzgs.helper.Pref
 import com.mzgs.helper.Remote
 import com.mzgs.helper.SimpleSplashHelper
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 class App : Application() {
+
+    private val activeExternalUiFlows = ConcurrentHashMap<Any, Activity>()
+    private val skipNextBackgroundAppOpenLoad = AtomicBoolean(false)
+
+    companion object {
+        @Volatile
+        private var instance: App? = null
+
+        val remoteConfigVersion = mutableIntStateOf(0)
+
+        /**
+         * Guards external UI flows with a result callback (permission prompts, UMP, Settings)
+         * so App Open ads are neither preloaded on background nor shown on return.
+         */
+        fun beginExternalUiFlow(activity: Activity): () -> Unit {
+            val endAdSuppression = MzgsHelper.beginAppOpenAdSuppression(activity)
+            val app = instance
+            val token = Any()
+            app?.activeExternalUiFlows?.put(token, activity)
+            val ended = AtomicBoolean(false)
+            return {
+                if (ended.compareAndSet(false, true)) {
+                    app?.activeExternalUiFlows?.remove(token)
+                    endAdSuppression()
+                }
+            }
+        }
+
+        /**
+         * Guards fire-and-forget external launches (share sheet, direct Settings intents)
+         * so they don't trigger background App Open preloading.
+         */
+        fun suppressNextBackgroundAppOpenLoad() {
+            instance?.skipNextBackgroundAppOpenLoad?.set(true)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        instance = this
 
         FirebaseAnalyticsManager.initialize(this)
         FirebaseAnalyticsManager.logEvent("mzgs_app_started")
         Pref.init(this)
+
+        val mainHandler = Handler(Looper.getMainLooper())
+        Remote.addOnConfigAppliedListener {
+            mainHandler.post { remoteConfigVersion.intValue += 1 }
+        }
         Remote.init(this)
 
         AdmobMediation.config = AdmobConfig(
@@ -153,20 +205,20 @@ class App : Application() {
             DEBUG = ApplovinMaxDebug(useEmptyIds = false),
         )
 
-         MzgsHelper.registerFirstActivityCallbacks(
+        MzgsHelper.registerFirstActivityCallbacks(
             application = this,
             onActivityResumed = { activity ->
-               
                 // SimpleSplashHelper.setCustomImage(R.drawable.splash)
                 SimpleSplashHelper.showSplash(activity)
 
+                val endUmpFlow = beginExternalUiFlow(activity)
                 MzgsHelper.showUmpConsent(activity, forceShowDebug = false) {
+                    endUmpFlow()
+                    // Preload interstitials at startup; load App Open only when the user backgrounds the app.
                     AdmobMediation.initialize(this@App) {
-                        AdmobMediation.loadAppOpenAd(activity)
                         AdmobMediation.loadInterstitial(activity)
                     }
-                    ApplovinMaxMediation.initialize(this@App){
-                        ApplovinMaxMediation.loadAppOpenAd(activity)
+                    ApplovinMaxMediation.initialize(this@App) {
                         ApplovinMaxMediation.loadInterstitial(activity)
                     }
 
@@ -181,19 +233,57 @@ class App : Application() {
             },
         )
 
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            override fun onActivityResumed(activity: Activity) {
+                skipNextBackgroundAppOpenLoad.set(false)
+            }
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+            override fun onActivityDestroyed(activity: Activity) {
+                activeExternalUiFlows.entries.removeIf { it.value === activity }
+            }
+        })
+
         MzgsHelper.registerAppLifecycleCallbacks(
             application = this,
+            onGoBackground = { activity ->
+                val skipOneShot = skipNextBackgroundAppOpenLoad.getAndSet(false)
+                val shouldLoad = MzgsHelper.isAllowedCountry &&
+                    !ApplovinMaxMediation.isFullscreenAdShowing &&
+                    !skipOneShot &&
+                    activeExternalUiFlows.isEmpty() &&
+                    !hasExternalActivityOnTop(activity)
+                if (shouldLoad) {
+                    // Loads MAX first; falls back to direct AdMob only if MAX fails to load.
+                    Ads.loadAppOpenAd(activity)
+                }
+            },
             onGoForeground = { activity ->
-                if (!ApplovinMaxMediation.isFullscreenAdShowing) {
+                if (MzgsHelper.isAllowedCountry && !ApplovinMaxMediation.isFullscreenAdShowing) {
                     Ads.showAppOpenAd(activity)
-                } else {
-                    AdmobMediation.showAppOpenAd(activity)
                 }
             },
         )
     }
+
+    @Suppress("DEPRECATION")
+    private fun hasExternalActivityOnTop(activity: Activity): Boolean = try {
+        val manager = activity.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+        manager.appTasks.any { task ->
+            val info = task.taskInfo
+            info?.id == activity.taskId &&
+                info.topActivity?.packageName?.let { it != activity.packageName } == true
+        }
+    } catch (_: RuntimeException) {
+        false
+    }
 }
 ```
+
+> **Important:** Do **not** add an `else { AdmobMediation.showAppOpenAd(activity) }` branch inside `onGoForeground` when `ApplovinMaxMediation.isFullscreenAdShowing` is `true`—that would attempt to show an AdMob App Open ad on top of an active MAX fullscreen ad. Also avoid eagerly preloading App Open ads on cold start; call `Ads.loadAppOpenAd(activity)` inside `onGoBackground` (which loads networks in waterfall order—loading `admob` only if `applovin` fails to load—and does not auto-reload or loop retries in the foreground) to keep AdMob Show Rate healthy.
 
 App-open ads are automatically suppressed when returning from an external activity
 in the app's task (including the standard document/media picker), and after an
@@ -205,31 +295,33 @@ needed for same-task pickers. Separate-task pickers cannot be detected this way.
 Failed ad displays still allow the existing app-open fallback.
 
 UMP consent (`showUmpConsent`) and in-app review (`showInappRate`) also suppress
-app-open ads automatically while their UI is active and through the return.
-For permission requests, sign-in, billing, biometric authentication, or update
-flows launched by your app, call `beginAppOpenAdSuppression(activity)` before
-launching and invoke its returned function from the completion/cancellation
-callback, including failures. Both calls must run on the main thread. For example,
-inside your Activity:
+app-open ad **display** automatically while their UI is active and through the return.
+When loading App Open ads in `onGoBackground`, wrap permission requests, Settings
+launches, sign-in, billing, biometric authentication, or update flows with
+`App.beginExternalUiFlow(activity)` (which wraps `MzgsHelper.beginAppOpenAdSuppression(activity)`)
+and invoke its returned function from the completion/cancellation callback, including
+failures. For fire-and-forget launches like `Intent.createChooser(...)`, call
+`App.suppressNextBackgroundAppOpenLoad()` right before `startActivity(...)`.
+Both calls must run on the main thread. For example, inside your Activity:
 
 ```kotlin
-private var endPermissionSuppression: (() -> Unit)? = null
+private var endPermissionFlow: (() -> Unit)? = null
 private val permissionLauncher = registerForActivityResult(
     ActivityResultContracts.RequestMultiplePermissions()
 ) { result ->
-    endPermissionSuppression?.invoke()
-    endPermissionSuppression = null
+    endPermissionFlow?.invoke()
+    endPermissionFlow = null
     // Handle granted/denied permissions here.
 }
 
 fun requestAppPermissions(permissions: Array<String>) {
-    if (endPermissionSuppression != null) return
-    endPermissionSuppression = MzgsHelper.beginAppOpenAdSuppression(this)
+    if (endPermissionFlow != null) return
+    endPermissionFlow = App.beginExternalUiFlow(this)
     try {
         permissionLauncher.launch(permissions)
     } catch (e: RuntimeException) {
-        endPermissionSuppression?.invoke()
-        endPermissionSuppression = null
+        endPermissionFlow?.invoke()
+        endPermissionFlow = null
         throw e
     }
 }
@@ -241,18 +333,14 @@ dialogs are not detected automatically, so wrap the actual request in the host
 app. Destroying the launching Activity releases its unfinished flows. Existing
 file-picker integration needs no changes.
 
-Consumers must update to a release containing this change; existing published
-library versions do not change automatically.
-
 ### Init listeners
 
 ```kotlin
 // Runs after both AdMob and AppLovin MAX initialization callbacks complete.
 // If both are already initialized, it runs immediately.
 Ads.setInitListener {
-    Ads.loadInterstitial(activity)
-    Ads.loadRewarded(activity)
-    Ads.loadAppOpenAd(activity)
+    // Both SDKs are ready. Preload only the formats you actually expect to show soon.
+    ApplovinMaxMediation.loadInterstitial(activity)
 }
 
 // Runs after AppLovin MAX initialization completes.
@@ -298,37 +386,40 @@ override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
 
-      lifecycleScope.launch {
-            val activity = this@MainActivity
+    lifecycleScope.launch {
+        val activity = this@MainActivity
 
-            MzgsHelper.initAllowedCountry(
-                context = activity,
-                debugAllow = true,
-                defaultRestrictedCountries = listOf(
-                    "UK", "US", "GB", "CN", "MX", "JP", "KR", "AR", "HK", "IN", "PK", "TR", "VN", "RU", "SG", "MO", "TW", "PY","BR",
-                ),
-            )
+        MzgsHelper.initAllowedCountry(
+            context = activity,
+            debugAllow = true,
+            defaultRestrictedCountries = listOf(
+                "UK", "US", "GB", "CN", "MX", "JP", "KR", "AR", "HK",
+                "IN", "PK", "TR", "VN", "RU", "SG", "MO", "TW", "PY", "BR",
+            ),
+        )
 
+        SimpleSplashHelper.setOnComplete {
+            FirebaseAnalyticsManager.logEvent("mzgs_splash_completed")
 
-            SimpleSplashHelper.setOnComplete {
-                FirebaseAnalyticsManager.logEvent("mzgs_splash_completed")
+            if (!MzgsHelper.isAllowedCountry) {
+                isSplashComplete.value = true
+                return@setOnComplete
+            }
 
-                Ads.showSplashAds(activity) {
-                    FirebaseAnalyticsManager.logEvent("mzgs_splash_completed_ads_closed")
-
-                    isSplashComplete.value = true
-
-                    
-
-
-                }
+            Ads.showSplashAds(activity) {
+                FirebaseAnalyticsManager.logEvent("mzgs_splash_completed_ads_closed")
+                isSplashComplete.value = true
             }
         }
-
+    }
 
     setContent {
         MzgsAndroidHelperTheme {
-            MainExampleScreen(isSplashComplete = isSplashComplete.value)
+            val remoteConfigVersion = App.remoteConfigVersion.intValue
+            MainExampleScreen(
+                isSplashComplete = isSplashComplete.value,
+                remoteConfigVersion = remoteConfigVersion,
+            )
         }
     }
 }
@@ -337,16 +428,15 @@ override fun onCreate(savedInstanceState: Bundle?) {
 ### Fullscreen ads with fallback ordering
 
 ```kotlin
-// Fullscreen ads are cached. Load before show, ideally after SDK init completes.
-Ads.loadInterstitial(activity, networks = "applovin,admob")
-
-// Optional: set useAppOpenFallbackDefault=true in remote config, or override per call.
+// Preload interstitials after SDK init completes.
+// If a network has no cached ad when showInterstitial/showRewarded is called,
+// it automatically triggers a bounded background load for subsequent calls.
+ApplovinMaxMediation.loadInterstitial(activity)
 
 Ads.showInterstitial(
     activity,
     networks = "applovin,admob",
 ) { adShowed ->
-    // If fallback is enabled and interstitials fail, app open is tried as a fallback.
     // adShowed is true only when an ad was actually shown and then closed.
 }
 
@@ -367,11 +457,9 @@ Ads.showRewarded(
 `onAdClosed(adShowed)`.
 If a cached interstitial, rewarded, or app open ad is selected but fails while showing, the helper
 tries the next configured network before calling `onAdClosed`.
-When `showInterstitial` is called with `useAppOpenFallback = true`, the helper tries app open ads
-with the same network order after all interstitial networks fail or cannot show.
-Set remote config key `useAppOpenFallbackDefault` to change the default for `showInterstitial` and
-`showInterstitialWithCycle`; the default is false. Pass `useAppOpenFallback` directly to override it
-for one call.
+If a network has no cached ad (and no retry is already scheduled), `showInterstitial` and
+`showRewarded` automatically trigger a bounded background load (up to 4 backoff retries) so a
+subsequent attempt can serve it.
 
 ### Interstitial with cycle (remote-configurable)
 
@@ -382,7 +470,6 @@ Ads.showInterstitialWithCycle(
     defaultValue = 3,
     startAfter = 1,
     networks = "applovin,admob",
-    useAppOpenFallback = true,
     onAdShowFailed = { network, errorMessage ->
         // Called if a loaded ad fails while showing.
     },
@@ -396,10 +483,45 @@ Ads.showInterstitialWithCycle(
 `name = "interstitial_cycle_home"`, set `interstitial_cycle_home_start_after` to `1`; with a cycle
 value of `2`, the interstitial is shown on calls 3, 5, 7, and so on.
 
+#### Activity navigation & back-press safety
+
+Always perform `startActivity(...)` or `finish()` **inside `onAdClosed`**—never call `finish()`
+immediately after `showInterstitialWithCycle(...)`, and never call `showInterstitial*` inside an
+Activity's `onCreate()` before it is `RESUMED`:
+
+```kotlin
+// Opening a new Activity:
+Ads.showInterstitialWithCycle(
+    activity = this,
+    name = "interstitial_on_player_open",
+    defaultValue = 3,
+) {
+    startActivity(intent)
+}
+
+// Closing on back press (with double-tap guard):
+onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+    override fun handleOnBackPressed() {
+        isEnabled = false
+        Ads.showInterstitialWithCycle(
+            activity = this@PlayerActivity,
+            name = "interstitial_on_play_back",
+            defaultValue = 2,
+        ) {
+            if (!isFinishing && !isDestroyed) {
+                finish()
+            }
+        }
+    }
+})
+```
+
 ### Compose banners, MREC, and native ads
 
 The example screen keeps the network order editable and passes the same value
-to fullscreen and Compose ad helpers.
+to fullscreen and Compose ad helpers. If all configured networks fail initial load,
+`Ads.showBanner` and `Ads.showMrec` automatically retry with bounded exponential backoff
+(`30s -> 60s -> 120s`, up to 3 retry rounds) while the composable stays attached.
 
 ```kotlin
 var networks by remember { mutableStateOf("applovin,admob") }
@@ -500,6 +622,16 @@ if (!MzgsHelper.isAllowedCountry) {
 // New remote values are applied and saved to prefs when the fetch completes.
 val splashTime = Remote.getLong("splash_time", 11_000)
 ```
+
+Country detection checks telephony SIM (`simCountryIso`) and network (`networkCountryIso`)
+codes first, and only falls back to device locale (`locales[0].country`) when both are empty
+(so English-language devices with a local SIM are not misclassified as `US`/`GB`). In whitelist
+mode (`only_free_music = true`), IP country lookup still runs and re-evaluates `isAllowedCountry`
+automatically once remote config is applied.
+
+To react to newly fetched remote config in Compose **without** blocking startup, register
+`Remote.addOnConfigAppliedListener` before calling `Remote.init(application)` (as shown in
+`App.kt` above) and observe the version state (`App.remoteConfigVersion.intValue`) in your UI.
 
 If you need remote values before continuing, use `initSync` from a coroutine.
 It reads cached values first, then waits for the fetch to finish or fail, and defaults to waiting 5 seconds.

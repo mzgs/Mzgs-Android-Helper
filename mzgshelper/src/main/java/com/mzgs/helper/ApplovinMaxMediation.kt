@@ -50,8 +50,6 @@ object ApplovinMaxMediation {
     private const val INIT_WAIT_TIMEOUT_MS = 120_000L
     private const val BANNER_INIT_WAIT_TIMEOUT_MS = 30_000L
     private const val INIT_POLL_INTERVAL_MS = 1_000L
-    private const val LOAD_RETRY_INITIAL_DELAY_MS = 8_000L
-    private const val LOAD_RETRY_MAX_DELAY_MS = 256_000L
     private const val AD_EXPIRATION_MS = 3_600_000L
 
     var config: ApplovinMaxConfig = ApplovinMaxConfig()
@@ -76,10 +74,8 @@ object ApplovinMaxMediation {
     @Volatile private var appOpenLoadedAtMs = 0L
     @Volatile private var interstitialRetryAttempt = 0
     @Volatile private var rewardedRetryAttempt = 0
-    @Volatile private var appOpenRetryAttempt = 0
     private var interstitialRetryRunnable: Runnable? = null
     private var rewardedRetryRunnable: Runnable? = null
-    private var appOpenRetryRunnable: Runnable? = null
 
     private var interstitialOnAdClosed: () -> Unit = {}
     private var interstitialActivityRef: WeakReference<Activity>? = null
@@ -90,6 +86,7 @@ object ApplovinMaxMediation {
     private var rewardedOnUserRewarded: (String, Int) -> Unit = { _, _ -> }
     private var appOpenOnAdClosedInternal: () -> Unit = {}
     private var appOpenOnAdShowFailed: (String) -> Unit = {}
+    @Volatile private var appOpenOnLoadFailed: (() -> Unit)? = null
 
     fun initialize(context: Context, onInitComplete: () -> Unit = {}) {
         val appContext = context.applicationContext
@@ -456,7 +453,9 @@ object ApplovinMaxMediation {
                 ) {
                     val signal = retrySignal.value
                     if (signal > 0) {
-                        delay(retryDelayMs((retryAttempt.value - 1).coerceAtLeast(0)))
+                        val delayMs = fullscreenRetryDelayMs((retryAttempt.value - 1).coerceAtLeast(0))
+                            ?: return@LaunchedEffect
+                        delay(delayMs)
                     }
                     val container = nativeAdContainerState.value ?: return@LaunchedEffect
                     val nativeAdView = nativeAdViewState.value
@@ -542,6 +541,9 @@ object ApplovinMaxMediation {
         if (!AppLovinSdk.getInstance(context).isInitialized || config.INTERSTITIAL_AD_UNIT_ID.isBlank()) {
             return false
         }
+        if (interstitialRetryRunnable == null && !isInterstitialLoading) {
+            interstitialRetryAttempt = 0
+        }
 
         val ad = interstitialAd
         if (ad == null) {
@@ -562,6 +564,9 @@ object ApplovinMaxMediation {
         if (!AppLovinSdk.getInstance(context).isInitialized || config.REWARDED_AD_UNIT_ID.isBlank()) {
             return false
         }
+        if (rewardedRetryRunnable == null && !isRewardedLoading) {
+            rewardedRetryAttempt = 0
+        }
 
         val ad = rewardedAd
         if (ad == null) {
@@ -578,24 +583,37 @@ object ApplovinMaxMediation {
         return requestRewardedLoad(ad)
     }
 
-    fun loadAppOpenAd(context: Context): Boolean {
+    fun loadAppOpenAd(context: Context): Boolean = loadAppOpenAd(context, null)
+
+    fun loadAppOpenAd(context: Context, onLoadFailed: (() -> Unit)?): Boolean {
         if (!AppLovinSdk.getInstance(context).isInitialized || config.APP_OPEN_AD_UNIT_ID.isBlank()) {
             return false
         }
 
         val ad = appOpenAd
         if (ad == null) {
+            appOpenOnLoadFailed = onLoadFailed
             createAppOpenAd()
-            return appOpenAd != null
+            if (appOpenAd == null) {
+                appOpenOnLoadFailed = null
+                return false
+            }
+            return true
         }
         if (isAdExpired(appOpenLoadedAtMs)) {
             appOpenLoadedAtMs = 0L
         }
-        if (ad.isReady) {
+        if (ad.isReady && appOpenLoadedAtMs != 0L) {
+            appOpenOnLoadFailed = null
             return true
         }
 
-        return requestAppOpenLoad(ad)
+        appOpenOnLoadFailed = onLoadFailed
+        val started = requestAppOpenLoad(ad)
+        if (!started) {
+            appOpenOnLoadFailed = null
+        }
+        return started
     }
 
     fun showMediationDebugger(context: Context) {
@@ -633,19 +651,7 @@ object ApplovinMaxMediation {
             return false
         }
         val ad = appOpenAd
-        if (refreshExpiredAppOpenAd()) {
-            FirebaseAnalyticsManager.logAdNotReady(
-                adType = "app_open",
-                adUnitId = config.APP_OPEN_AD_UNIT_ID,
-                adNetwork = "applovin",
-            )
-            onAdClosed()
-            return false
-        }
-        if (ad == null || !ad.isReady) {
-            if (appOpenRetryRunnable == null) {
-                loadAppOpenAd(activity.applicationContext)
-            }
+        if (clearExpiredAppOpenAd() || ad == null || !ad.isReady) {
             FirebaseAnalyticsManager.logAdNotReady(
                 adType = "app_open",
                 adUnitId = config.APP_OPEN_AD_UNIT_ID,
@@ -713,26 +719,21 @@ object ApplovinMaxMediation {
         return true
     }
 
-    private fun refreshExpiredAppOpenAd(): Boolean {
-        val ad = appOpenAd ?: return false
+    private fun clearExpiredAppOpenAd(): Boolean {
+        if (appOpenAd == null) return false
         if (!isAdExpired(appOpenLoadedAtMs)) {
             return false
         }
         appOpenLoadedAtMs = 0L
-        requestAppOpenLoad(ad)
         return true
-    }
-
-    private fun retryDelayMs(retryAttempt: Int): Long {
-        val multiplier = 1L shl retryAttempt.coerceAtMost(5)
-        return (LOAD_RETRY_INITIAL_DELAY_MS * multiplier).coerceAtMost(LOAD_RETRY_MAX_DELAY_MS)
     }
 
     private fun scheduleInterstitialRetry(ad: MaxInterstitialAd) {
         if (interstitialRetryRunnable != null) {
             return
         }
-        val delayMs = retryDelayMs(interstitialRetryAttempt++)
+        val delayMs = fullscreenRetryDelayMs(interstitialRetryAttempt) ?: return
+        interstitialRetryAttempt++
         interstitialRetryRunnable = Runnable {
             interstitialRetryRunnable = null
             requestInterstitialLoad(ad)
@@ -743,21 +744,11 @@ object ApplovinMaxMediation {
         if (rewardedRetryRunnable != null) {
             return
         }
-        val delayMs = retryDelayMs(rewardedRetryAttempt++)
+        val delayMs = fullscreenRetryDelayMs(rewardedRetryAttempt) ?: return
+        rewardedRetryAttempt++
         rewardedRetryRunnable = Runnable {
             rewardedRetryRunnable = null
             requestRewardedLoad(ad)
-        }.also { mainHandler.postDelayed(it, delayMs) }
-    }
-
-    private fun scheduleAppOpenRetry(ad: MaxAppOpenAd) {
-        if (appOpenRetryRunnable != null) {
-            return
-        }
-        val delayMs = retryDelayMs(appOpenRetryAttempt++)
-        appOpenRetryRunnable = Runnable {
-            appOpenRetryRunnable = null
-            requestAppOpenLoad(ad)
         }.also { mainHandler.postDelayed(it, delayMs) }
     }
 
@@ -951,9 +942,7 @@ object ApplovinMaxMediation {
                 override fun onAdLoaded(ad: MaxAd) {
                     isAppOpenLoading = false
                     appOpenLoadedAtMs = SystemClock.elapsedRealtime()
-                    appOpenRetryAttempt = 0
-                    appOpenRetryRunnable?.let { mainHandler.removeCallbacks(it) }
-                    appOpenRetryRunnable = null
+                    appOpenOnLoadFailed = null
                     FirebaseAnalyticsManager.logAdLoad(
                         adType = "app_open",
                         adUnitId = config.APP_OPEN_AD_UNIT_ID,
@@ -965,7 +954,8 @@ object ApplovinMaxMediation {
                 override fun onAdLoadFailed(adUnitId: String, error: MaxError) {
                     isAppOpenLoading = false
                     appOpenLoadedAtMs = 0L
-                    scheduleAppOpenRetry(appOpen)
+                    val fallback = appOpenOnLoadFailed
+                    appOpenOnLoadFailed = null
                     FirebaseAnalyticsManager.logAdLoad(
                         adType = "app_open",
                         adUnitId = config.APP_OPEN_AD_UNIT_ID,
@@ -974,6 +964,7 @@ object ApplovinMaxMediation {
                         errorMessage = error.message,
                         errorCode = error.code,
                     )
+                    fallback?.invoke()
                 }
 
                 override fun onAdDisplayFailed(ad: MaxAd, error: MaxError) {
@@ -984,7 +975,6 @@ object ApplovinMaxMediation {
                     appOpenOnAdShowFailed = {}
                     appOpenOnAdClosedInternal()
                     appOpenOnAdClosedInternal = {}
-                    requestAppOpenLoad(appOpen)
                     FirebaseAnalyticsManager.logAdFailedToShow(
                         adType = "app_open",
                         adUnitId = config.APP_OPEN_AD_UNIT_ID,
@@ -1000,7 +990,6 @@ object ApplovinMaxMediation {
                     appOpenOnAdShowFailed = {}
                     appOpenOnAdClosedInternal()
                     appOpenOnAdClosedInternal = {}
-                    requestAppOpenLoad(appOpen)
                 }
 
                 override fun onAdDisplayed(ad: MaxAd) {

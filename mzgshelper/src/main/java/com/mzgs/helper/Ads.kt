@@ -12,13 +12,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.google.android.gms.ads.AdSize
 import kotlinx.coroutines.delay
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val BANNER_RETRY_INITIAL_DELAY_MS = 30_000L
 private const val BANNER_MAX_RETRY_ROUNDS = 3
+private const val FULLSCREEN_RETRY_INITIAL_DELAY_MS = 8_000L
+private const val FULLSCREEN_MAX_RETRY_ATTEMPTS = 4
 
 internal fun bannerRetryDelayMs(retryRound: Int): Long? {
     if (retryRound < 0 || retryRound >= BANNER_MAX_RETRY_ROUNDS) return null
     return BANNER_RETRY_INITIAL_DELAY_MS shl retryRound
+}
+
+internal fun fullscreenRetryDelayMs(retryAttempt: Int): Long? {
+    if (retryAttempt < 0 || retryAttempt >= FULLSCREEN_MAX_RETRY_ATTEMPTS) return null
+    return FULLSCREEN_RETRY_INITIAL_DELAY_MS shl retryAttempt
 }
 
 object Ads {
@@ -48,16 +56,6 @@ object Ads {
                 // android.util.Log is unmocked in local JVM unit tests.
             }
         }
-    }
-
-    /**
-     * Overrides the default value used by interstitial APIs for app open fallback.
-     * Leave null to use Remote Config key "useAppOpenFallbackDefault" with false as fallback.
-     */
-    var useAppOpenFallbackDefault: Boolean? = null
-
-    private fun shouldUseAppOpenFallbackDefault(): Boolean {
-        return useAppOpenFallbackDefault ?: Remote.getBool("useAppOpenFallbackDefault", false)
     }
 
     /**
@@ -101,24 +99,13 @@ object Ads {
     fun showInterstitial(
         activity: Activity,
         networks: String = "applovin,admob",
-        useAppOpenFallback: Boolean = shouldUseAppOpenFallbackDefault(),
         onAdClosed: (adShowed: Boolean) -> Unit = {},
     ) {
         showInterstitialInternal(
             activity = activity,
             networks = networks,
             onAdShowFailed = { _, _ -> },
-            onAdClosed = { interstitialShowed ->
-                if (!interstitialShowed && useAppOpenFallback) {
-                    showAppOpenAd(
-                        activity = activity,
-                        networks = networks,
-                        onAdClosed = onAdClosed,
-                    )
-                } else {
-                    onAdClosed(interstitialShowed)
-                }
-            },
+            onAdClosed = onAdClosed,
         )
     }
 
@@ -127,7 +114,6 @@ object Ads {
         name: String,
         defaultValue: Int = 3,
         networks: String = "applovin,admob",
-        useAppOpenFallback: Boolean = shouldUseAppOpenFallbackDefault(),
         startAfter: Int = 0,
         onAdShowFailed: (network: String, errorMessage: String) -> Unit = { _, _ -> },
         onAdClosed: (adShowed: Boolean) -> Unit = {},
@@ -149,17 +135,7 @@ object Ads {
                 activity = activity,
                 networks = networks,
                 onAdShowFailed = onAdShowFailed,
-                onAdClosed = { interstitialShowed ->
-                    if (!interstitialShowed && useAppOpenFallback) {
-                        showAppOpenAd(
-                            activity = activity,
-                            networks = networks,
-                            onAdClosed = onAdClosed,
-                        )
-                    } else {
-                        onAdClosed(interstitialShowed)
-                    }
-                },
+                onAdClosed = onAdClosed,
             )
             return
         }
@@ -475,19 +451,34 @@ object Ads {
         activity: Activity,
         networks: String = "applovin,admob",
     ): Boolean {
-        val networks = normalizedNetworks(networks)
-        var loadRequested = false
-
-        for (network in networks) {
-            val requested = when (network) {
-                "applovin" -> ApplovinMaxMediation.loadAppOpenAd(activity)
-                "admob" -> AdmobMediation.loadAppOpenAd(activity)
+        val appContext = activity.applicationContext
+        val orderedNetworks = normalizedNetworks(networks)
+        return loadAppOpenAdSequentially(orderedNetworks) { network, onLoadFailed ->
+            when (network) {
+                "applovin" -> ApplovinMaxMediation.loadAppOpenAd(appContext, onLoadFailed)
+                "admob" -> AdmobMediation.loadAppOpenAd(appContext, onLoadFailed)
                 else -> false
             }
-            loadRequested = loadRequested || requested
         }
+    }
 
-        return loadRequested
+    internal fun loadAppOpenAdSequentially(
+        networks: List<String>,
+        startIndex: Int = 0,
+        loadNetwork: (network: String, onLoadFailed: () -> Unit) -> Boolean,
+    ): Boolean {
+        for (index in startIndex until networks.size) {
+            val advanced = AtomicBoolean(false)
+            val started = loadNetwork(networks[index]) {
+                if (advanced.compareAndSet(false, true)) {
+                    loadAppOpenAdSequentially(networks, index + 1, loadNetwork)
+                }
+            }
+            if (started) {
+                return true
+            }
+        }
+        return false
     }
 
     @Composable

@@ -56,37 +56,34 @@ class MainActivity : ComponentActivity() {
 
         lifecycleScope.launch {
             val activity = this@MainActivity
-            MzgsHelper.initAllowedCountry(activity, debugAllow = false, defaultRestrictedCountries = listOf(
-                    "UK", "US", "GB", "CN", "MX", "JP", "KR", "AR", "HK", "IN", "PK", "TR", "VN", "RU", "SG", "MO", "TW", "PY")
+            MzgsHelper.initAllowedCountry(
+                context = activity,
+                debugAllow = false,
+                defaultRestrictedCountries = listOf(
+                    "UK", "US", "GB", "CN", "MX", "JP", "KR", "AR", "HK",
+                    "IN", "PK", "TR", "VN", "RU", "SG", "MO", "TW", "PY",
+                ),
             )
 
             // SimpleSplashHelper.setCustomImage(R.drawable.cleaner)
             SimpleSplashHelper.setOnComplete {
                 FirebaseAnalyticsManager.logEvent("mzgs_splash_completed")
 
-                Ads.showSplashAds(activity){
+                Ads.showSplashAds(activity) {
                     FirebaseAnalyticsManager.logEvent("mzgs_splash_completed_ads_closed")
                     isSplashComplete.value = true
-
-                    // Load Applovin ads
-                    ApplovinMaxMediation.setInitListener {
-                        ApplovinMaxMediation.loadInterstitial(activity)
-                        ApplovinMaxMediation.loadAppOpenAd(activity)
-                    }
                 }
             }
-
-
-
-
-        } // end launch
-
-
-
+        }
 
         setContent {
             MzgsAndroidHelperTheme {
-                MainExampleScreen(isSplashComplete = isSplashComplete.value)
+                // Reading remoteConfigVersion recomposes when background Remote.init applies new values.
+                val remoteConfigVersion = App.remoteConfigVersion.intValue
+                MainExampleScreen(
+                    isSplashComplete = isSplashComplete.value,
+                    remoteConfigVersion = remoteConfigVersion,
+                )
             }
         }
 
@@ -96,11 +93,15 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MainExampleScreen(isSplashComplete: Boolean) {
+private fun MainExampleScreen(
+    isSplashComplete: Boolean,
+    remoteConfigVersion: Int,
+) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
+    val isAllowedCountry = remember(remoteConfigVersion) { MzgsHelper.isAllowedCountry }
 
     Scaffold(
         topBar = { TopAppBar(title = { Text("Mzgs Helper Example") }) },
@@ -115,6 +116,10 @@ private fun MainExampleScreen(isSplashComplete: Boolean) {
             verticalArrangement = Arrangement.spacedBy(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            Text(
+                text = "Allowed country: $isAllowedCountry (config v$remoteConfigVersion)",
+                style = MaterialTheme.typography.bodyMedium
+            )
             Button(
                 onClick = {
                     val currentActivity = activity
@@ -124,9 +129,16 @@ private fun MainExampleScreen(isSplashComplete: Boolean) {
                         }
                         return@Button
                     }
-                    currentActivity.startActivity(
-                        Intent(currentActivity, ExampleActivity::class.java)
-                    )
+                    // Show interstitial before launching another Activity, never inside its onCreate().
+                    Ads.showInterstitialWithCycle(
+                        activity = currentActivity,
+                        name = "interstitial_open_example",
+                        defaultValue = 3,
+                    ) {
+                        currentActivity.startActivity(
+                            Intent(currentActivity, ExampleActivity::class.java)
+                        )
+                    }
                 },
                 modifier = Modifier.fillMaxWidth()
             ) {

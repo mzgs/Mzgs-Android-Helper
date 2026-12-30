@@ -62,8 +62,6 @@ object AdmobMediation {
     private const val ADMOB_APP_ID_KEY = "com.google.android.gms.ads.APPLICATION_ID"
     private const val INIT_WAIT_TIMEOUT_MS = 120_000L
     private const val INIT_POLL_INTERVAL_MS = 1_000L
-    private const val LOAD_RETRY_INITIAL_DELAY_MS = 8_000L
-    private const val LOAD_RETRY_MAX_DELAY_MS = 256_000L
     private const val AD_EXPIRATION_MS = 3_600_000L
     private const val TEST_INTERSTITIAL_AD_UNIT_ID = "ca-app-pub-3940256099942544/1033173712"
     private const val TEST_BANNER_AD_UNIT_ID = "ca-app-pub-3940256099942544/6300978111"
@@ -92,10 +90,9 @@ object AdmobMediation {
     @Volatile private var appOpenLoadedAtMs = 0L
     @Volatile private var interstitialRetryAttempt = 0
     @Volatile private var rewardedRetryAttempt = 0
-    @Volatile private var appOpenRetryAttempt = 0
     private var interstitialRetryRunnable: Runnable? = null
     private var rewardedRetryRunnable: Runnable? = null
-    private var appOpenRetryRunnable: Runnable? = null
+    @Volatile private var appOpenOnLoadFailed: (() -> Unit)? = null
 
     fun initialize(context: Context, onInitComplete: () -> Unit = {}) {
         val appContext = context.applicationContext
@@ -199,10 +196,14 @@ object AdmobMediation {
     }
 
     fun loadInterstitial(context: Context): Boolean {
+        if (interstitialRetryRunnable == null && !isInterstitialLoading) {
+            interstitialRetryAttempt = 0
+        }
         return requestInterstitialLoad(context)
     }
 
     private fun requestInterstitialLoad(context: Context): Boolean {
+        val appContext = context.applicationContext
         if (!isInitialized || config.INTERSTITIAL_AD_UNIT_ID.isBlank()) {
             return false
         }
@@ -216,7 +217,7 @@ object AdmobMediation {
         isInterstitialLoading = true
         val request = AdRequest.Builder().build()
         InterstitialAd.load(
-            context,
+            appContext,
             config.INTERSTITIAL_AD_UNIT_ID,
             request,
             object : InterstitialAdLoadCallback() {
@@ -264,10 +265,14 @@ object AdmobMediation {
     }
 
     fun loadRewarded(context: Context): Boolean {
+        if (rewardedRetryRunnable == null && !isRewardedLoading) {
+            rewardedRetryAttempt = 0
+        }
         return requestRewardedLoad(context)
     }
 
     private fun requestRewardedLoad(context: Context): Boolean {
+        val appContext = context.applicationContext
         if (!isInitialized || config.REWARDED_AD_UNIT_ID.isBlank()) {
             return false
         }
@@ -281,7 +286,7 @@ object AdmobMediation {
         isRewardedLoading = true
         val request = AdRequest.Builder().build()
         RewardedAd.load(
-            context,
+            appContext,
             config.REWARDED_AD_UNIT_ID,
             request,
             object : RewardedAdLoadCallback() {
@@ -328,11 +333,30 @@ object AdmobMediation {
         return true
     }
 
-    fun loadAppOpenAd(context: Context): Boolean {
-        return requestAppOpenAdLoad(context)
+    fun loadAppOpenAd(context: Context): Boolean = loadAppOpenAd(context, null)
+
+    fun loadAppOpenAd(context: Context, onLoadFailed: (() -> Unit)?): Boolean {
+        if (!isInitialized || config.APP_OPEN_AD_UNIT_ID.isBlank()) {
+            return false
+        }
+        if (isAdExpired(appOpenLoadedAtMs)) {
+            appOpenAd = null
+            appOpenLoadedAtMs = 0L
+        }
+        if (appOpenAd != null) {
+            appOpenOnLoadFailed = null
+            return true
+        }
+        appOpenOnLoadFailed = onLoadFailed
+        val started = requestAppOpenAdLoad(context)
+        if (!started) {
+            appOpenOnLoadFailed = null
+        }
+        return started
     }
 
     private fun requestAppOpenAdLoad(context: Context): Boolean {
+        val appContext = context.applicationContext
         if (!isInitialized || config.APP_OPEN_AD_UNIT_ID.isBlank()) {
             return false
         }
@@ -346,7 +370,7 @@ object AdmobMediation {
         isAppOpenLoading = true
         val request = AdRequest.Builder().build()
         AppOpenAd.load(
-            context,
+            appContext,
             config.APP_OPEN_AD_UNIT_ID,
             request,
             object : AppOpenAd.AppOpenAdLoadCallback() {
@@ -362,9 +386,7 @@ object AdmobMediation {
                     appOpenAd = ad
                     appOpenLoadedAtMs = SystemClock.elapsedRealtime()
                     isAppOpenLoading = false
-                    appOpenRetryAttempt = 0
-                    appOpenRetryRunnable?.let { mainHandler.removeCallbacks(it) }
-                    appOpenRetryRunnable = null
+                    appOpenOnLoadFailed = null
                     FirebaseAnalyticsManager.logAdLoad(
                         adType = "app_open",
                         adUnitId = config.APP_OPEN_AD_UNIT_ID,
@@ -377,8 +399,9 @@ object AdmobMediation {
                     appOpenAd = null
                     appOpenLoadedAtMs = 0L
                     isAppOpenLoading = false
+                    val fallback = appOpenOnLoadFailed
+                    appOpenOnLoadFailed = null
                     Log.w(TAG, "App open failed to load: ${loadAdError.message}")
-                    scheduleAppOpenRetry(context.applicationContext)
                     FirebaseAnalyticsManager.logAdLoad(
                         adType = "app_open",
                         adUnitId = config.APP_OPEN_AD_UNIT_ID,
@@ -387,6 +410,7 @@ object AdmobMediation {
                         errorMessage = loadAdError.message,
                         errorCode = loadAdError.code,
                     )
+                    fallback?.invoke()
                 }
             },
         )
@@ -423,7 +447,7 @@ object AdmobMediation {
         return true
     }
 
-    private fun refreshExpiredAppOpenAd(context: Context): Boolean {
+    private fun clearExpiredAppOpenAd(): Boolean {
         if (appOpenAd == null) {
             return false
         }
@@ -432,23 +456,19 @@ object AdmobMediation {
         }
         appOpenAd = null
         appOpenLoadedAtMs = 0L
-        requestAppOpenAdLoad(context.applicationContext)
         return true
-    }
-
-    private fun retryDelayMs(retryAttempt: Int): Long {
-        val multiplier = 1L shl retryAttempt.coerceAtMost(5)
-        return (LOAD_RETRY_INITIAL_DELAY_MS * multiplier).coerceAtMost(LOAD_RETRY_MAX_DELAY_MS)
     }
 
     private fun scheduleInterstitialRetry(context: Context) {
         if (interstitialRetryRunnable != null) {
             return
         }
-        val delayMs = retryDelayMs(interstitialRetryAttempt++)
+        val delayMs = fullscreenRetryDelayMs(interstitialRetryAttempt) ?: return
+        interstitialRetryAttempt++
+        val appContext = context.applicationContext
         interstitialRetryRunnable = Runnable {
             interstitialRetryRunnable = null
-            requestInterstitialLoad(context)
+            requestInterstitialLoad(appContext)
         }.also { mainHandler.postDelayed(it, delayMs) }
     }
 
@@ -456,21 +476,12 @@ object AdmobMediation {
         if (rewardedRetryRunnable != null) {
             return
         }
-        val delayMs = retryDelayMs(rewardedRetryAttempt++)
+        val delayMs = fullscreenRetryDelayMs(rewardedRetryAttempt) ?: return
+        rewardedRetryAttempt++
+        val appContext = context.applicationContext
         rewardedRetryRunnable = Runnable {
             rewardedRetryRunnable = null
-            requestRewardedLoad(context)
-        }.also { mainHandler.postDelayed(it, delayMs) }
-    }
-
-    private fun scheduleAppOpenRetry(context: Context) {
-        if (appOpenRetryRunnable != null) {
-            return
-        }
-        val delayMs = retryDelayMs(appOpenRetryAttempt++)
-        appOpenRetryRunnable = Runnable {
-            appOpenRetryRunnable = null
-            requestAppOpenAdLoad(context)
+            requestRewardedLoad(appContext)
         }.also { mainHandler.postDelayed(it, delayMs) }
     }
 
@@ -491,7 +502,7 @@ object AdmobMediation {
         }
         if (ad == null) {
             if (interstitialRetryRunnable == null) {
-                requestInterstitialLoad(activity.applicationContext)
+                loadInterstitial(activity.applicationContext)
             }
             onAdClosed()
             return false
@@ -698,7 +709,9 @@ object AdmobMediation {
                 LaunchedEffect(resolvedAdUnitId, retrySignal.value) {
                     val signal = retrySignal.value
                     if (signal > 0) {
-                        delay(retryDelayMs((retryAttempt.value - 1).coerceAtLeast(0)))
+                        val delayMs = fullscreenRetryDelayMs((retryAttempt.value - 1).coerceAtLeast(0))
+                            ?: return@LaunchedEffect
+                        delay(delayMs)
                     }
                     if (isLoading.value || nativeAdState.value != null) {
                         return@LaunchedEffect
@@ -1084,7 +1097,7 @@ object AdmobMediation {
         }
         if (ad == null) {
             if (rewardedRetryRunnable == null) {
-                requestRewardedLoad(activity.applicationContext)
+                loadRewarded(activity.applicationContext)
             }
             onAdClosed()
             return false
@@ -1174,19 +1187,7 @@ object AdmobMediation {
             return false
         }
         val ad = appOpenAd
-        if (refreshExpiredAppOpenAd(activity)) {
-            FirebaseAnalyticsManager.logAdNotReady(
-                adType = "app_open",
-                adUnitId = config.APP_OPEN_AD_UNIT_ID,
-                adNetwork = "admob",
-            )
-            onAdClosed()
-            return false
-        }
-        if (ad == null) {
-            if (appOpenRetryRunnable == null) {
-                requestAppOpenAdLoad(activity.applicationContext)
-            }
+        if (clearExpiredAppOpenAd() || ad == null) {
             FirebaseAnalyticsManager.logAdNotReady(
                 adType = "app_open",
                 adUnitId = config.APP_OPEN_AD_UNIT_ID,
@@ -1202,7 +1203,6 @@ object AdmobMediation {
             override fun onAdDismissedFullScreenContent() {
                 isAppOpenShowing = false
                 onAdClosed()
-                requestAppOpenAdLoad(activity)
             }
 
             override fun onAdShowedFullScreenContent() {
@@ -1223,7 +1223,6 @@ object AdmobMediation {
                     adNetwork = "admob",
                     errorMessage = adError.message,
                 )
-                requestAppOpenAdLoad(activity)
             }
         }
         ad.show(activity)

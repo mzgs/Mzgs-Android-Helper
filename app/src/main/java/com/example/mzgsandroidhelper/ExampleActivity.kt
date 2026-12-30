@@ -2,6 +2,7 @@ package com.example.mzgsandroidhelper
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
@@ -19,14 +20,32 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.example.mzgsandroidhelper.ui.theme.MzgsAndroidHelperTheme
+import com.mzgs.helper.Ads
 
 class ExampleActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+
+        // Always finish() inside onAdClosed — never immediately after showInterstitialWithCycle().
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                isEnabled = false
+                Ads.showInterstitialWithCycle(
+                    activity = this@ExampleActivity,
+                    name = "interstitial_example_back",
+                    defaultValue = 2,
+                ) {
+                    if (!isFinishing && !isDestroyed) {
+                        finish()
+                    }
+                }
+            }
+        })
+
         setContent {
             MzgsAndroidHelperTheme {
-                ExampleScreen(onClose = { finish() })
+                ExampleScreen(onClose = { onBackPressedDispatcher.onBackPressed() })
             }
         }
     }
