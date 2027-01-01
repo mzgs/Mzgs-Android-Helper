@@ -17,6 +17,7 @@ Android helper library with utility tools and dual ad mediation (AdMob + AppLovi
 - minSdk 24, compileSdk 37 or higher
 - Java 17 / Kotlin JVM target 17
 - Jetpack Compose enabled for banner/MREC/native composables
+- Aligned BOM / Coroutines versions (same or newer than `mzgshelper/build.gradle.kts` — see [BOM & Dependency Alignment](#bom--dependency-alignment))
 
 
 ## 📦 Installation
@@ -58,6 +59,40 @@ dependencies {
  
 
 ## 🔧 Build Configuration
+
+### BOM & Dependency Alignment
+
+`mzgshelper/build.gradle.kts` declares Compose BOM, Firebase BOM, and Coroutines
+with `implementation(...)`, which Maven/Gradle publishes onto a consuming app's
+**runtime** classpath only—not its **compile** classpath.
+
+If a consuming app declares an **older** version of these dependencies, Kotlin
+compiles against the app's older version while the APK packages the newer
+version pulled in by `Mzgs-Android-Helper`. This compile/runtime skew can cause
+production crashes such as `java.lang.NoSuchMethodError` in Jetpack Compose /
+Material 3 (for example, `Slider` or other composables whose Kotlin default-arg
+signatures change between minor versions).
+
+Keep your app's `libs.versions.toml` / `build.gradle.kts` at **the same or newer**
+versions as `mzgshelper/build.gradle.kts`:
+
+| Dependency | Minimum Version in `mzgshelper` |
+|---|---|
+| `androidx.compose:compose-bom` | `2026.12.00` |
+| `com.google.firebase:firebase-bom` | `35.3.0` |
+| `org.jetbrains.kotlinx:kotlinx-coroutines-android` | `1.11.0` |
+
+> **Maintainer note:** Whenever you bump `compose-bom`, `firebase-bom`, or
+> `kotlinx-coroutines-android` in `mzgshelper/build.gradle.kts`, update the
+> table above in the same commit and align consuming apps when upgrading their
+> `Mzgs-Android-Helper` version.
+
+To verify there is no compile-vs-runtime version mismatch before shipping a release:
+
+```sh
+./gradlew :app:dependencies --configuration releaseCompileClasspath | grep -E "compose-bom|material3:|firebase-bom|kotlinx-coroutines-android"
+./gradlew :app:dependencies --configuration releaseRuntimeClasspath | grep -E "compose-bom|material3:|firebase-bom|kotlinx-coroutines-android"
+```
 
 ### R8 / ProGuard
 
